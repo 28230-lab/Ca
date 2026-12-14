@@ -1,0 +1,170 @@
+/**
+ * ระบบตัวช่วยเตือนการบ้าน (Google Apps Script + Google Sheets)
+ */
+
+const CONFIG = {
+  SHEET_NAME: 'Homework',
+  DEFAULT_EMAIL: 'your-email@gmail.com', // แก้เป็นอีเมลของคุณ
+  DAYS_BEFORE_ALERT: 1 // เตือนล่วงหน้ากี่วัน (1 = เตือนงานส่งวันนี้และพรุ่งนี้)
+};
+
+/**
+ * เปิดหน้าเว็บแอปพลิเคชัน (ต้องมีไฟล์ Index.html ในโปรเจกต์)
+ */
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('ระบบตัวช่วยเตือนการบ้าน')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/**
+ * เตรียมชีต Homework อัตโนมัติหากยังไม่มี
+ */
+function getOrCreateSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(CONFIG.SHEET_NAME);
+    sheet.appendRow(['วิชา', 'รายละเอียดงาน', 'วันกำหนดส่ง', 'สถานะ']);
+    sheet.getRange('A1:D1').setFontWeight('bold').setBackground('#f3f4f6');
+  }
+  return sheet;
+}
+
+/**
+ * แปลงวันที่ให้เป็นเวลาท้องถิ่นที่เที่ยงคืน (ป้องกันปัญหา Timezone คลาดเคลื่อน)
+ */
+function parseLocalDate_(val) {
+  if (val instanceof Date) {
+    return new Date(val.getFullYear(), val.getMonth(), val.getDate());
+  }
+  const parts = String(val).split('-');
+  if (parts.length === 3) {
+    return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  }
+  const d = new Date(val);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+/**
+ * ดึงรายการการบ้านทั้งหมดส่งให้หน้าเว็บ
+ */
+function getHomeworkList() {
+  const sheet = getOrCreateSheet_();
+  const data = sheet.getDataRange().getValues();
+  const tz = Session.getScriptTimeZone();
+  const list = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const [subject, task, dueDateRaw, status] = data[i];
+    if (!subject && !task) continue;
+
+    const dueDateStr = dueDateRaw
+      ? Utilities.formatDate(parseLocalDate_(dueDateRaw), tz, 'yyyy-MM-dd')
+      : '';
+
+    list.push({
+      row: i + 1, // เลขแถวจริงใน Google Sheets
+      subject: String(subject || ''),
+      task: String(task || ''),
+      dueDate: dueDateStr,
+      status: String(status || 'ยังไม่เสร็จ')
+    });
+  }
+  return list;
+}
+
+/**
+ * เพิ่มรายการการบ้านใหม่ลง Google Sheets
+ */
+function addHomework(item) {
+  const sheet = getOrCreateSheet_();
+  sheet.appendRow([
+    item.subject,
+    item.task,
+    item.dueDate,
+    'ยังไม่เสร็จ'
+  ]);
+  return getHomeworkList();
+}
+
+/**
+ * สลับสถานะ เสร็จแล้ว / ยังไม่เสร็จ
+ */
+function toggleHomeworkStatus(row) {
+  const sheet = getOrCreateSheet_();
+  const cell = sheet.getRange(row, 4);
+  const current = cell.getValue();
+  cell.setValue(current === 'เสร็จแล้ว' ? 'ยังไม่เสร็จ' : 'เสร็จแล้ว');
+  return getHomeworkList();
+}
+
+/**
+ * ลบรายการการบ้านตามแถว
+ */
+function deleteHomework(row) {
+  const sheet = getOrCreateSheet_();
+  sheet.deleteRow(row);
+  return getHomeworkList();
+}
+
+/**
+ * ตรวจสอบกำหนดส่งและส่งอีเมลแจ้งเตือน
+ * (เรียกใช้ได้ทั้งจาก Time-driven Trigger อัตโนมัติ และปุ่มทดสอบบนหน้าเว็บ)
+ */
+function checkHomeworkAndRemind(customEmail, customDays) {
+  const recipient = customEmail || CONFIG.DEFAULT_EMAIL;
+  const daysAlert = (customDays !== undefined && customDays !== null)
+    ? Number(customDays)
+    : CONFIG.DAYS_BEFORE_ALERT;
+
+  const sheet = getOrCreateSheet_();
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) {
+    return { sent: false, count: 0, message: 'ไม่มีรายการการบ้านในตาราง' };
+  }
+
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const tz = Session.getScriptTimeZone();
+  const urgentTasks = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const [subject, task, dueDateRaw, status] = data[i];
+    if (!subject || !dueDateRaw || status === 'เสร็จแล้ว') continue;
+
+    const dueDate = parseLocalDate_(dueDateRaw);
+    const diffDays = Math.round((dueDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+
+    if (diffDays <= daysAlert) {
+      let timeLabel = '';
+      if (diffDays < 0) {
+        timeLabel = `เลยกำหนดมาแล้ว ${Math.abs(diffDays)} วัน!`;
+      } else if (diffDays === 0) {
+        timeLabel = 'ส่งวันนี้!';
+      } else {
+        timeLabel = `เหลือเวลาอีก ${diffDays} วัน`;
+      }
+
+      const formattedDate = Utilities.formatDate(dueDate, tz, 'dd/MM/yyyy');
+      urgentTasks.push(`• [${subject}] ${task} — กำหนดส่ง: ${formattedDate} (${timeLabel})`);
+    }
+  }
+
+  if (urgentTasks.length > 0) {
+    const emailSubject = `แจ้งเตือนการบ้าน: มี ${urgentTasks.length} งานที่ต้องรีบส่ง`;
+    const emailBody =
+      'รายการการบ้านที่ใกล้ถึงกำหนดส่งหรือเลยกำหนดแล้ว:\n\n' +
+      urgentTasks.join('\n') +
+      '\n\nอัปเดตสถานะเป็น "เสร็จแล้ว" ในระบบเพื่อหยุดรับการแจ้งเตือนสำหรับงานนั้น';
+
+    MailApp.sendEmail(recipient, emailSubject, emailBody);
+    const msg = `ส่งอีเมลแจ้งเตือน ${urgentTasks.length} รายการ ไปยัง ${recipient} เรียบร้อยแล้ว`;
+    Logger.log(msg);
+    return { sent: true, count: urgentTasks.length, message: msg };
+  }
+
+  const emptyMsg = 'ไม่มีการบ้านที่ใกล้ถึงกำหนดส่งในเงื่อนไขที่ตั้งไว้';
+  Logger.log(emptyMsg);
+  return { sent: false, count: 0, message: emptyMsg };
+}
